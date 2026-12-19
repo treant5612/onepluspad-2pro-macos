@@ -1,33 +1,108 @@
 SPDX-License-Identifier: MIT
 Against Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 with the patches before it in this series.
 
-tu_autotune::get_optimal_mode() unconditionally forces render passes with
-drawcall_count < 5 to SYSMEM via ignore_small_rp unless TU_AUTOTUNE_FLAGS=
-tune_small is set. Core Animation compositing with Liquid Glass and shadows
+By default ignore_small_rp bypasses tuning for fewer than five draws.
+Core Animation compositing with Liquid Glass and shadows
 issues many 1..4 draw passes that clear and write/blend stored surfaces or
-use unstored single-sample depth/stencil attachments: in SYSMEM each clear
+use unstored single-sample depth/stencil attachments. A SYSMEM payload clear
 streams the full render target to DDR before the draws write/blend DDR again,
 whereas GMEM clears and blends on chip and stores once.
 
-Apply the exact bandwidth_algo::get_optimal_mode() inequality at 1x per-draw
+Apply the bandwidth inequality with static clear costs at 1x per-draw
 coverage to decide whether a 1..4 draw pass can beat SYSMEM in GMEM. Passes
 that cannot (such as 0-draw clears, single-draw unblended DONT_CARE->STORE
 blits, or single-draw LOAD->STORE blends) remain on ignore_small_rp with zero
-autotune query overhead; passes with clear/blend/overdraw or unstored depth/
+autotune query overhead. Passes with clear/blend/overdraw or unstored depth/
 stencil DDR amplification enter bandwidth_algo so measured sample coverage
 selects GMEM when it saves DDR bandwidth and SYSMEM when draws are tiny or
 disjoint.
 
+On A8xx with generic clears, a full zero clear of UBWC RGBA16F can
+update the flags alone. For a discarded attachment use the bound mip's
+padded flag allocation in the estimate. Keep the uncompressed upper
+bound for static small-pass admission.
+
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index b493dc5..39df58e 100644
+index b493dc5..6259b03 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -1917,7 +1917,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1060,6 +1060,47 @@
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
+ 
++      /* On A8xx an all-zero RGBA16F clear can update just the UBWC flags. For
++       * discarded color, GMEM has no matching store to discount.
++       */
++      static uint64_t ubwc_clear_savings(const struct tu_cmd_buffer *cmd, uint32_t pixels)
++      {
++         const auto &state = cmd->state;
++         const auto *pass = state.pass;
++         const auto *info = cmd->device->physical_device->info;
++         if (!pass->sysmem_bandwidth_per_pixel || info->chip != A8XX ||
++             !info->props.has_generic_clear || pass->subpass_count != 1 || pass->num_views ||
++             state.per_layer_render_area || state.framebuffer->layers != 1)
++            return 0;
++
++         const auto &area = state.render_areas[0];
++         if (area.offset.x || area.offset.y)
++            return 0;
++
++         uint64_t savings = 0;
++         for (unsigned i = 0; i < pass->attachment_count; i++) {
++            const auto &att = pass->attachments[i];
++            if (att.clear_mask != VK_IMAGE_ASPECT_COLOR_BIT || att.store || att.will_be_resolved ||
++                att.samples != VK_SAMPLE_COUNT_1_BIT || att.format != VK_FORMAT_R16G16B16A16_SFLOAT)
++               continue;
++
++            const auto *iview = state.attachments[i];
++            if (!iview->view.ubwc_enabled || iview->image->vk.format != att.format ||
++                iview->view.width != area.extent.width || iview->view.height != area.extent.height)
++               continue;
++
++            const VkClearColorValue zero = {};
++            if (memcmp(&state.clear_values[i].color, &zero, sizeof(zero)))
++               continue;
++
++            const auto &slice = iview->image->layout[0].ubwc_slices[iview->vk.base_mip_level];
++            uint64_t full = static_cast<uint64_t>(att.cpp) * pixels;
++            if (slice.size0 < full)
++               savings += full - slice.size0;
++         }
++         return savings;
++      }
++
+     public:
+       void update(uint32_t samples)
+       {
+@@ -1067,11 +1108,12 @@
+       }
+ 
+       render_mode get_optimal_mode(rp_history &history,
+-                                   const struct tu_cmd_state *cmd_state,
++                                   const struct tu_cmd_buffer *cmd,
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+                                    const struct tu_render_pass_state *rp_state)
+       {
++         const auto *cmd_state = &cmd->state;
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+             for (unsigned i = 0; i < cmd_state->pass->num_views; i++) {
+@@ -1086,6 +1128,8 @@
+ 
+          uint64_t sysmem_bandwidth = static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) * pass_pixel_count;
+          uint64_t gmem_bandwidth = static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * pass_pixel_count;
++
++         sysmem_bandwidth -= ubwc_clear_savings(cmd, pass_pixel_count);
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+          uint64_t mean_samples = mean_samples_passed.get();
+@@ -1917,7 +1961,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
 +   /* Let small passes (1..4 draws) enter bandwidth_algo when their static per-pixel bandwidth can
-+    * beat GMEM at 1x per-draw coverage (matching bandwidth_algo::get_optimal_mode()'s inequality),
++    * beat GMEM at 1x per-draw coverage (an upper bound before UBWC clear savings),
 +    * e.g. CLEAR+draw, blended multi-draw, or unstored depth/stencil passes. Single-draw unblended
 +    * DONT_CARE->STORE overwrites and single-draw LOAD->STORE blends fail this test and stay on
 +    * SYSMEM with zero autotune query overhead.
@@ -43,3 +118,12 @@ index b493dc5..39df58e 100644
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled)
+@@ -2005,7 +2062,7 @@
+       return history.profiled.get_optimal_mode(history);
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++      return history.bandwidth.get_optimal_mode(history, cmd_buffer, pass, framebuffer, rp_state);
+ 
+    return default_mode;
+ }
